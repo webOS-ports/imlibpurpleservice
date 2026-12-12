@@ -235,18 +235,50 @@ TEST(SignalContact, AOneWordNameClearsTheFamilyName)
 	EXPECT_EQ("", get(name, "familyName"));
 }
 
-// The other services are as they were: the name goes to "displayName" alone.
-TEST(SignalContact, OtherServicesUnchanged)
+// The other services do not follow a name (it is not yet known to be safe to), so a different
+// name is no change: it used to be written to "displayName" alone, which left the nickname as it
+// was, and the contact was written again at every login.
+TEST(SignalContact, OtherServicesAreNotWrittenForAName)
+{
+	ContactConsolidationHelper helper;
+	MojObject oldContact = contact("Anna");
+	MojObject diffs;
+	MojObject whatsapp = buddy("type_whatsapp", "+31611111111", "+31611111111");
+	EXPECT_FALSE(helper.hasChanges(oldContact, whatsapp, diffs));
+	MojObject telegram = buddy("type_telegram", "id1", "Anna \xF0\x9F\x8C\xB8");
+	EXPECT_FALSE(helper.hasChanges(oldContact, telegram, diffs));
+	EXPECT_EQ("(none)", get(diffs, "_id"));
+	EXPECT_EQ("(none)", get(diffs, "displayName"));
+}
+
+// A new avatar is still written for them, without the name.
+TEST(SignalContact, OtherServicesStillTakeANewAvatar)
 {
 	ContactConsolidationHelper helper;
 	MojObject oldContact = contact("Anna");
 	MojObject newBuddy = buddy("type_whatsapp", "+31611111111", "+31611111111");
+	newBuddy.putString("avatar", "/var/luna/data/im-avatars/new.png");
 	MojObject diffs;
 	ASSERT_TRUE(helper.hasChanges(oldContact, newBuddy, diffs));
-	EXPECT_EQ("+31611111111", get(diffs, "displayName"));
+	EXPECT_EQ("++contact", get(diffs, "_id"));
+	EXPECT_EQ("(none)", get(diffs, "displayName"));
 	EXPECT_EQ("(none)", get(diffs, "nickname"));
-	MojObject name;
-	EXPECT_FALSE(diffs.get("name", name));
+	MojObject photos;
+	ASSERT_TRUE(diffs.get("photos", photos));
+	EXPECT_EQ(1u, photos.size());
+}
+
+// A Signal contact written with a new name is the same at the next login: no write again.
+TEST(SignalContact, ANewNameIsWrittenOnce)
+{
+	ContactConsolidationHelper helper;
+	MojObject oldContact = contact("Anna Jansen");
+	MojObject newBuddy = buddy("type_signal", UUID, "Anna de Vries");
+	MojObject diffs;
+	ASSERT_TRUE(helper.hasChanges(oldContact, newBuddy, diffs));
+	MojObject written = contact(get(diffs, "nickname").c_str());
+	MojObject again;
+	EXPECT_FALSE(helper.hasChanges(written, newBuddy, again));
 }
 
 TEST(SignalContact, NewContactIsNamedAsBefore)

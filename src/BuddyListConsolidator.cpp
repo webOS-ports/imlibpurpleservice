@@ -398,29 +398,30 @@ bool ContactConsolidationHelper::hasChanges(MojObject& oldContact, MojObject& ne
 	MojString serviceName;
 	bool serviceFound = false;
 	newBuddy.get("serviceName", serviceName, serviceFound);
-	if (nameChanged && serviceFound && serviceName == "type_signal")
+	bool isSignal = serviceFound && serviceName == "type_signal";
+	if (nameChanged && isSignal)
 	{
 		SignalNames::Display incoming;
 		incoming.name = newDisplayName.data();
 		incoming.standIn = SignalNames::isStandIn(newDisplayName.data());
 		nameChanged = SignalNames::replacesStored(oldDisplayName.data(), incoming);
 	}
-	if (nameChanged)
+	// webOS: the name a contact is shown by is its nickname and name, as formatForDB writes them
+	// for a new contact, and that is what the name above is compared with. Only for Signal, where
+	// a stand-in is kept from going over a name (above), is a new name followed: the other
+	// services' names are not yet known to be safe to follow (a WhatsApp buddy is "+<number>"
+	// until its push name is in), so for them a different name is no change at all. It used to be
+	// written to "displayName" alone, which nothing shows the contact by and which left the
+	// nickname as it was: the same difference came back at every login, and the contact (and,
+	// through the contacts linker, its person) was written again each time for nothing.
+	if (nameChanged && isSignal)
 	{
 		hasChanges = true;
 		diffs.put("displayName", newDisplayName);
-		// webOS Signal: the name a contact is shown by is its nickname and name, as formatForDB
-		// writes them for a new contact. Only "displayName" is written above, which leaves both
-		// as they were: a contact made while its buddy had no name kept the account id it was
-		// given for one. Only for Signal, where a stand-in is kept from going over a name (above);
-		// the other services' names are not yet known to be safe to follow.
-		if (serviceFound && serviceName == "type_signal")
-		{
-			diffs.put("nickname", newDisplayName);
-			MojObject nameObj;
-			if (nameFromBuddy(newBuddy, newDisplayName, true, nameObj))
-				diffs.put("name", nameObj);
-		}
+		diffs.put("nickname", newDisplayName);
+		MojObject nameObj;
+		if (nameFromBuddy(newBuddy, newDisplayName, true, nameObj))
+			diffs.put("name", nameObj);
 	}
 
 	// Buddy avatar is stored in the Contact.photo object
