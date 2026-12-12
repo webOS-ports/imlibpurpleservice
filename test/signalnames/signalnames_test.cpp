@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 
 // What BuddyListConsolidator.cpp needs from the rest of the service, which these tests leave out
@@ -313,4 +314,75 @@ TEST(SignalContact, NewContactIsNamedAsBefore)
 	MojObject nameless;
 	ASSERT_TRUE(helper.formatForDB(accountId, buddy("type_gometa", "744870190", nullptr), nameless));
 	EXPECT_FALSE(nameless.get("name", name));
+}
+
+namespace {
+
+MojObject ids(std::initializer_list<const char*> list)
+{
+	MojObject a(MojObject::TypeArray);
+	for (const char* id : list)
+		a.pushString(id);
+	return a;
+}
+
+// The ids BuddyListConsolidator::confirmMissing gives to delete at `now` seconds, sorted and joined
+// by spaces.
+std::string confirmed(const char* account, long now, std::initializer_list<const char*> missing)
+{
+	MojString accountId;
+	accountId.assign(account);
+	MojObject out(MojObject::TypeArray);
+	BuddyListConsolidator::confirmMissing(accountId, ids(missing), now, out);
+	std::set<std::string> sorted;
+	for (MojObject::ConstArrayIterator i = out.arrayBegin(); i != out.arrayEnd(); ++i)
+	{
+		MojString s;
+		i->stringValue(s);
+		sorted.insert(s.data());
+	}
+	std::string joined;
+	for (const std::string& s : sorted)
+		joined += (joined.empty() ? "" : " ") + s;
+	return joined;
+}
+
+} // namespace
+
+const long GRACE = BuddyListConsolidator::MISSING_GRACE_SECONDS;
+
+// The followed WhatsApp Channels come up to a minute after login: the lists taken before that
+// (at login, and at a re-sync for other buddies) leave them out, and their contacts used to be
+// deleted and added again at every login. They are kept, however many lists leave them out.
+TEST(MissingBuddy, MissingForAWhileIsKept)
+{
+	EXPECT_EQ("", confirmed("acc-login", 100, {"++channel"}));
+	EXPECT_EQ("", confirmed("acc-login", 109, {"++channel"}));
+	EXPECT_EQ("", confirmed("acc-login", 100 + GRACE - 1, {"++channel"}));
+	EXPECT_EQ("", confirmed("acc-login", 100 + GRACE + 5, {}));
+}
+
+TEST(MissingBuddy, MissingLongEnoughIsDeleted)
+{
+	EXPECT_EQ("", confirmed("acc-gone", 100, {"++a", "++b"}));
+	EXPECT_EQ("++a", confirmed("acc-gone", 100 + GRACE, {"++a", "++c"}));
+	EXPECT_EQ("", confirmed("acc-gone", 100 + GRACE + 1, {"++c"}));
+	EXPECT_EQ("++c", confirmed("acc-gone", 100 + 2 * GRACE, {"++c"}));
+}
+
+// A buddy that came back starts its wait again when it is missing again.
+TEST(MissingBuddy, BackAgainStartsOver)
+{
+	EXPECT_EQ("", confirmed("acc-back", 100, {"++a"}));
+	EXPECT_EQ("", confirmed("acc-back", 200, {}));
+	EXPECT_EQ("", confirmed("acc-back", 100 + GRACE, {"++a"}));
+	EXPECT_EQ("++a", confirmed("acc-back", 100 + 2 * GRACE, {"++a"}));
+}
+
+TEST(MissingBuddy, AccountsAreKeptApart)
+{
+	EXPECT_EQ("", confirmed("acc-one", 100, {"++x"}));
+	EXPECT_EQ("", confirmed("acc-two", 100 + GRACE, {"++x"}));
+	EXPECT_EQ("++x", confirmed("acc-one", 100 + GRACE, {"++x"}));
+	EXPECT_EQ("", confirmed("acc-two", 100 + GRACE + 1, {"++x"}));
 }

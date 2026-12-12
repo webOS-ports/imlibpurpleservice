@@ -30,6 +30,11 @@
 #include "IMServiceHandler.h"
 #include "SignalNames.h"
 
+#include <map>
+#include <string>
+
+#include <glib.h>
+
 const unsigned int BuddyListConsolidator::CONTACTS_SET = 0x01;
 const unsigned int BuddyListConsolidator::BUDDYSTATUS_SET = 0x02;
 const unsigned int BuddyListConsolidator::NEW_BUDDYLIST_SET = 0x04;
@@ -133,8 +138,30 @@ MojErr BuddyListConsolidator::consolidateContacts()
 			}
 			else
 			{
-				m_dbClient.del(m_contactsDeleteSlot, contactIdsToDelete.arrayBegin(), contactIdsToDelete.arrayEnd());
+				// webOS: a buddy can also be missing from a complete list for a while: whatsmeow
+				// adds the followed WhatsApp Channels ("<id>@newsletter") up to a minute after
+				// login, and the lists taken before that (at login, and at a re-sync for other
+				// buddies) leave them out. Each login deleted such a contact and added it again,
+				// and with it its person. A contact is now deleted only when its buddy has been
+				// missing for MISSING_GRACE_SECONDS: one really removed goes at the first list
+				// after that, usually at the next login.
+				MojObject confirmedIds(MojObject::TypeArray);
+				confirmMissing(m_accountId, contactIdsToDelete, (long) (g_get_monotonic_time() / G_USEC_PER_SEC), confirmedIds);
+				if (confirmedIds.size() < contactIdsToDelete.size())
+				{
+					MojLogWarning(IMServiceApp::s_log, _T("consolidateContacts: keeping %d contacts whose buddy has been missing for less than %ld s"), (int) (contactIdsToDelete.size() - confirmedIds.size()), MISSING_GRACE_SECONDS);
+				}
+				if (!confirmedIds.empty())
+				{
+					m_dbClient.del(m_contactsDeleteSlot, confirmedIds.arrayBegin(), confirmedIds.arrayEnd());
+				}
 			}
+		}
+		else
+		{
+			// Nothing is missing: nothing is waiting to be deleted either.
+			MojObject none(MojObject::TypeArray), unused(MojObject::TypeArray);
+			confirmMissing(m_accountId, none, (long) (g_get_monotonic_time() / G_USEC_PER_SEC), unused);
 		}
 
 		if (!contactsToMerge.empty())
@@ -144,6 +171,32 @@ MojErr BuddyListConsolidator::consolidateContacts()
 	}
 
 	return err;
+}
+
+const long BuddyListConsolidator::MISSING_GRACE_SECONDS = 600;
+
+// Per account, the contacts complete buddy lists leave out, with when that was first seen. Only in
+// memory: after a restart the wait starts again.
+static std::map<std::string, std::map<std::string, long> > s_missingContacts;
+
+void BuddyListConsolidator::confirmMissing(const MojString& accountId, const MojObject& missingIds, long nowSeconds, MojObject& confirmedIds)
+{
+	std::map<std::string, long>& before = s_missingContacts[std::string(accountId.data())];
+	std::map<std::string, long> now;
+	MojObject::ConstArrayIterator itr = missingIds.arrayBegin();
+	for (; itr != missingIds.arrayEnd(); ++itr)
+	{
+		MojString id;
+		if (itr->stringValue(id) != MojErrNone)
+			continue;
+		std::string key(id.data());
+		std::map<std::string, long>::const_iterator seen = before.find(key);
+		long since = (seen != before.end()) ? seen->second : nowSeconds;
+		if (nowSeconds - since >= MISSING_GRACE_SECONDS)
+			confirmedIds.push(*itr);
+		now[key] = since;
+	}
+	before.swap(now);
 }
 
 MojErr BuddyListConsolidator::consolidateBuddyStatus()
