@@ -28,6 +28,7 @@
 #include "IMServiceApp.h"
 #include "PalmImCommon.h"
 #include "IMServiceHandler.h"
+#include "SignalNames.h"
 
 const unsigned int BuddyListConsolidator::CONTACTS_SET = 0x01;
 const unsigned int BuddyListConsolidator::BUDDYSTATUS_SET = 0x02;
@@ -333,6 +334,47 @@ bool ContactConsolidationHelper::getUsername(const MojObject& contact, MojString
 }
 
 
+// A contact's "name" object for a buddy: the first and last name when the prpl gave them (Telegram,
+// for saved contacts), else the display name split on its last space: "Alan Morford" is given
+// "Alan", family "Morford"; a single word is the given name. Without a "name" the Contacts and
+// Messaging apps show the raw IM id (the nickname alone is not used for display). Returns false
+// when the buddy has no name at all. bothParts writes an empty part too, for a merge into a
+// contact that may still have one from an earlier name.
+static bool nameFromBuddy(const MojObject& buddy, const MojString& displayName, bool bothParts, MojObject& nameObj)
+{
+	bool found = false;
+	MojString given, family;
+	buddy.get("firstName", given, found);
+	const bool hasFirst = found && !given.empty();
+	buddy.get("lastName", family, found);
+	const bool hasLast = found && !family.empty();
+	if (!hasFirst)
+		given.clear();
+	if (!hasLast)
+		family.clear();
+	if (!hasFirst && !hasLast)
+	{
+		if (displayName.empty())
+			return false;
+		const char* full = displayName.data();
+		const char* sp = strrchr(full, ' ');
+		if (sp != NULL && sp != full && *(sp + 1) != '\0')
+		{
+			given.assign(full, (MojSize)(sp - full));
+			family.assign(sp + 1);
+		}
+		else
+		{
+			given = displayName;
+		}
+	}
+	if (bothParts || !given.empty())
+		nameObj.put("givenName", given);
+	if (bothParts || !family.empty())
+		nameObj.put("familyName", family);
+	return true;
+}
+
 // Compares the avatar path and displayName for contacts. If there are diffs, the changed properties
 // are added to the diffs object along with the _id property so it can be used with db.merge
 //TODO: compare avatar, displayName, status, availability, and group for buddy status.
@@ -348,10 +390,37 @@ bool ContactConsolidationHelper::hasChanges(MojObject& oldContact, MojObject& ne
 	// synced yet on reconnect), NOT "the name was cleared". The old code overwrote the good name with ""
 	// here, blanking contacts and helping un-link 744870190 from Alan Morford (same class as the avatar
 	// bug below). Genuine name changes still carry a non-empty value.
-	if (!newDisplayName.empty() && oldDisplayName != newDisplayName)
+	//
+	// webOS Signal: a buddy without a name comes with a stand-in for one (SignalNames.h), which
+	// must not go over a name the contact has: the buddy list is rebuilt at every start, and read
+	// before the names are in.
+	bool nameChanged = !newDisplayName.empty() && oldDisplayName != newDisplayName;
+	MojString serviceName;
+	bool serviceFound = false;
+	newBuddy.get("serviceName", serviceName, serviceFound);
+	if (nameChanged && serviceFound && serviceName == "type_signal")
+	{
+		SignalNames::Display incoming;
+		incoming.name = newDisplayName.data();
+		incoming.standIn = SignalNames::isStandIn(newDisplayName.data());
+		nameChanged = SignalNames::replacesStored(oldDisplayName.data(), incoming);
+	}
+	if (nameChanged)
 	{
 		hasChanges = true;
 		diffs.put("displayName", newDisplayName);
+		// webOS Signal: the name a contact is shown by is its nickname and name, as formatForDB
+		// writes them for a new contact. Only "displayName" is written above, which leaves both
+		// as they were: a contact made while its buddy had no name kept the account id it was
+		// given for one. Only for Signal, where a stand-in is kept from going over a name (above);
+		// the other services' names are not yet known to be safe to follow.
+		if (serviceFound && serviceName == "type_signal")
+		{
+			diffs.put("nickname", newDisplayName);
+			MojObject nameObj;
+			if (nameFromBuddy(newBuddy, newDisplayName, true, nameObj))
+				diffs.put("name", nameObj);
+		}
 	}
 
 	// Buddy avatar is stored in the Contact.photo object
@@ -526,42 +595,9 @@ bool ContactConsolidationHelper::formatForDB(const MojString& accountId, const M
 				contact.put("phoneNumbers", phonesArray);
 			}
 
-			MojString firstName, lastName;
-			buddy.get("firstName", firstName, found);
-			bool hasFirst = found && !firstName.empty();
-			buddy.get("lastName", lastName, found);
-			bool hasLast = found && !lastName.empty();
-			if (hasFirst || hasLast)
-			{
-				MojObject nameObj;
-				if (hasFirst) nameObj.put("givenName", firstName);
-				if (hasLast)  nameObj.put("familyName", lastName);
+			MojObject nameObj;
+			if (nameFromBuddy(buddy, hasDisplayName ? nickname : MojString(), false, nameObj))
 				contact.put("name", nameObj);
-			}
-			else if (hasDisplayName && !nickname.empty())
-			{
-				// webOS: prpls like Facebook provide only a full display name (structured_name.text),
-				// not first/last. Without a "name" object the Contacts/Messaging app shows the raw IM
-				// id ("id<username>") instead of the name (nickname alone is not used for display).
-				// Split the display name on the last space so it renders properly:
-				// "Alan Morford" -> given "Alan", family "Morford"; a single token -> givenName.
-				MojObject nameObj;
-				const char* full = nickname.data();
-				const char* sp = strrchr(full, ' ');
-				if (sp != NULL && sp != full && *(sp + 1) != '\0')
-				{
-					MojString given, family;
-					given.assign(full, (MojSize)(sp - full));
-					family.assign(sp + 1);
-					nameObj.put("givenName", given);
-					nameObj.put("familyName", family);
-				}
-				else
-				{
-					nameObj.put("givenName", nickname);
-				}
-				contact.put("name", nameObj);
-			}
 
 			valid = true;
 			MojLogInfo(IMServiceApp::s_log, _T("contact with username=%s is valid"), username.data());

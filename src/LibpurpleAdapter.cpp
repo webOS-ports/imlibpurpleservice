@@ -72,6 +72,7 @@
 #include "WebosSendSignals.h"
 #include "IrcSupport.h"
 #include "ChannelOptions.h"
+#include "SignalNames.h"
 
 //#include <cjson/json.h>
 //#include <lunaservice.h>
@@ -273,7 +274,6 @@ static void ircChannelsChanged(PurpleAccount* account);
 // human-friendly WhatsApp display name (push-name, else "+<phone>"); defined lower, used in incoming_message_cb
 static std::string whatsAppDisplayName(const char* alias, const char* username);
 // true if s is a bare Signal ACI UUID (8-4-4-4-12 hex); defined lower, used in incoming_message_cb
-static bool isSignalUuid(const char* s);
 static void adapterUIInit(void);
 static GHashTable* getClientInfo(void);
 static gboolean adapterInvokeIO(GIOChannel *source, GIOCondition condition, gpointer data);
@@ -781,7 +781,7 @@ static std::string getWebosUsername(const char* purpleUsername, std::string cons
 	// the webOS ims.value (+E.164) so the Signal identity merges with the same phone contact. presage's
 	// send accepts +E.164 (classify_recipient -> resolve_phone_to_uuid), so the reverse path just passes
 	// it through. Falls back to the UUID when no phone is known (phone-number sharing off).
-	if (serviceName == "type_signal" && account != NULL && isSignalUuid(u.c_str()))
+	if (serviceName == "type_signal" && account != NULL && SignalNames::isUuid(u.c_str()))
 	{
 		PurpleBuddy* b = purple_find_buddy(account, u.c_str());
 		if (b != NULL)
@@ -1513,6 +1513,22 @@ static void buddy_added_cb(PurpleBuddy* buddy)
 	scheduleAccountResync(purple_buddy_get_account(buddy));
 }
 
+// webOS Signal: purple-presage adds a buddy for whoever writes and names it later, when the phone's
+// contacts or the person's profile have come: an alias change, which adds no buddy. The buddy list
+// read after the buddy was added has no name for it then (SignalNames.h), and nothing read it again.
+// Do so when a Signal buddy's alias changes, through the same debounce as an added buddy. Only for
+// Signal: the other prpls name a buddy as they add it.
+static void blist_node_aliased_cb(PurpleBlistNode* node, const char* oldAlias)
+{
+	(void) oldAlias;
+	if (node == NULL || !PURPLE_BLIST_NODE_IS_BUDDY(node))
+		return;
+	PurpleAccount* account = purple_buddy_get_account((PurpleBuddy*)node);
+	if (account == NULL || getServiceNameFromPurpleAccount(account) != "type_signal")
+		return;
+	scheduleAccountResync(account);
+}
+
 // webOS Servers/Rooms M3: a CHAT (e.g. a Discord guild channel) added to the blist AFTER the
 // initial buddy burst must also (re)trigger the post-login re-sync, so enumerateServersChannels
 // picks up channels that populate late (channels are chats, not buddies, so buddy-added misses
@@ -1659,6 +1675,9 @@ static void registerPresenceUpdateSignals(gpointer loginState)
 		// webOS Servers/Rooms M3: also catch chats (Discord guild channels) added to the blist, so a
 		// late-arriving channel re-triggers the server/channel enumeration (see blist_node_added_cb).
 		purple_signal_connect(blist_handle, "blist-node-added", &handle, PURPLE_CALLBACK(blist_node_added_cb),
+				GINT_TO_POINTER(FALSE));
+		// webOS Signal: a buddy named after it was added (see blist_node_aliased_cb).
+		purple_signal_connect(blist_handle, "blist-node-aliased", &handle, PURPLE_CALLBACK(blist_node_aliased_cb),
 				GINT_TO_POINTER(FALSE));
 		purple_signal_connect(blist_handle, "buddy-privacy-changed", &handle, PURPLE_CALLBACK(buddy_blocked_cb),
 				GINT_TO_POINTER(FALSE));
@@ -2609,23 +2628,22 @@ void incoming_message_cb(PurpleConversation* conv, const char* who, const char* 
 		}
 	}
 
-	// webOS Signal: contacts are opaque ACI UUIDs. presage sets a profile-name alias when it has
-	// one; when it doesn't, never surface the raw UUID -- show the alias if human, else a generic
-	// label. from.addr keeps the routable UUID.
+	// webOS Signal: a sender is an account id (a UUID), never shown as a name. Name it by its
+	// buddy's alias when that is a name (SignalNames.h). Without one a group message's sender is
+	// "Signal user"; a 1:1 sender gets no name, as the chat threader makes a 1:1 sender's name the
+	// thread's and a stand-in must not go over the name the thread has. from.addr keeps the id.
 	if (usernameFromDisplay == NULL && serviceName == "type_signal")
 	{
 		PurpleBuddy* senderBuddy = purple_find_buddy(account, usernameFrom);
 		const char* senderAlias = senderBuddy ? purple_buddy_get_alias_only(senderBuddy) : NULL;
-		if (senderAlias && *senderAlias && !isSignalUuid(senderAlias))
-		{
+		if (channelName == NULL)
+			usernameFromDisplayBuf = SignalNames::senderName(senderAlias);
+		else if (!SignalNames::isStandIn(senderAlias) || SignalNames::isPhoneNumber(senderAlias))
 			usernameFromDisplayBuf = senderAlias;
+		else if (SignalNames::isRawId(usernameFrom))
+			usernameFromDisplayBuf = SignalNames::UNNAMED;
+		if (!usernameFromDisplayBuf.empty())
 			usernameFromDisplay = usernameFromDisplayBuf.c_str();
-		}
-		else if (isSignalUuid(usernameFrom))
-		{
-			usernameFromDisplayBuf = "Signal user";
-			usernameFromDisplay = usernameFromDisplayBuf.c_str();
-		}
 	}
 
 	// webOS Telegram: a 1:1 sender is the buddy "id<userId>", which is all the app has to show until
@@ -4187,27 +4205,6 @@ static bool isBlankName(const char* s)
 
 // True if a WhatsApp buddy string is just a raw id (no human push-name): the part before '@' is
 // only digits/phone punctuation. A real push-name ("Alan", "Vladushka") has a letter there.
-// true if s is a bare Signal ACI UUID like "1594a976-5256-4fc6-b855-d23232cc5579" (8-4-4-4-12 hex).
-static bool isSignalUuid(const char* s)
-{
-	if (s == NULL)
-		return false;
-	std::string u(s);
-	if (u.size() != 36)
-		return false;
-	for (size_t i = 0; i < 36; ++i)
-	{
-		char c = u[i];
-		if (i == 8 || i == 13 || i == 18 || i == 23)
-		{
-			if (c != '-') return false;
-		}
-		else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
-			return false;
-	}
-	return true;
-}
-
 static bool isWhatsAppRawId(const char* s)
 {
 	if (s == NULL || *s == '\0')
@@ -4353,12 +4350,12 @@ bool LibpurpleAdapter::getFullBuddyList(const char* serviceName, const char* use
 			// webOS Signal: never DROP a Signal contact for being nameless. On a linked (secondary)
 			// device purple-presage often has no synced address-book name, so the buddy arrives with
 			// an empty alias; skipping it here (like the tdlib path below) hid real contacts that were
-			// actively messaging (e.g. +31611745571 / Alan). Keep it and fall back to the username
-			// (a "+<phone>" or UUID) in the displayName block below. presage's profile-name sync
-			// upgrades this to a real name when one becomes available.
+			// actively messaging. Keep it: the displayName block below names it by its number or as
+			// "Signal user", and presage's profile-name sync upgrades this to a real name when one
+			// becomes available.
 			else if (isSignal)
 			{
-				// intentionally not skipped; displayName falls back to the username below
+				// intentionally not skipped
 			}
 			// webOS Telegram port: skip deleted/nameless users. tdlib gives them no name, so the
 			// contact would otherwise show a raw "id<number>". Not reporting them here also makes the
@@ -4403,6 +4400,17 @@ bool LibpurpleAdapter::getFullBuddyList(const char* serviceName, const char* use
 				std::string cleanName = stripAstral(waName.c_str());
 				buddyObj.putString("displayName", cleanName.empty() ? waName.c_str() : cleanName.c_str());
 			}
+			else if (isSignal)
+			{
+				// A Signal buddy is an account id (a UUID) and may have no alias yet, or one that is
+				// only its number: never give the id as its name (SignalNames.h). The consolidator
+				// keeps a contact's name over a stand-in, and the alias, when it comes, brings the
+				// buddy list again (blist_node_aliased_cb).
+				const char* phone = purple_blist_node_get_string(&buddyToBeAdded->node, "phone_number");
+				const SignalNames::Display display = SignalNames::displayName(resolvedAlias, phone);
+				std::string cleanName = stripAstral(display.name.c_str());
+				buddyObj.putString("displayName", cleanName.empty() ? display.name.c_str() : cleanName.c_str());
+			}
 			else if (resolvedAlias != NULL)
 			{
 				// webOS Telegram port: strip only astral emoji/flags (unrenderable on this WebKit), keep
@@ -4411,14 +4419,6 @@ bool LibpurpleAdapter::getFullBuddyList(const char* serviceName, const char* use
 				// back to a raw "id<number>".
 				std::string cleanName = stripAstral(resolvedAlias);
 				buddyObj.putString("displayName", cleanName.empty() ? resolvedAlias : cleanName.c_str());
-			}
-			else if (isSignal)
-			{
-				// nameless Signal buddy (kept above): show its username -- a "+<phone>" or UUID -- so
-				// the contact still appears (by number) instead of vanishing from Contacts.
-				const char* u = buddyToBeAdded->name ? buddyToBeAdded->name : "";
-				std::string cleanName = stripAstral(u);
-				buddyObj.putString("displayName", cleanName.empty() ? u : cleanName.c_str());
 			}
 
 			PurpleBuddyIcon* icon = purple_buddy_get_icon(buddyToBeAdded);
@@ -5373,9 +5373,9 @@ static std::string chatMemberName(PurpleAccount* account, const std::string& ser
 	if (serviceName == "type_whatsapp")
 		return whatsAppDisplayName(alias, who);
 	if (serviceName == "type_signal") {
-		if (alias != NULL && !isSignalUuid(alias))
+		if (!SignalNames::isStandIn(alias) || SignalNames::isPhoneNumber(alias))
 			return alias;
-		return isSignalUuid(who) ? "Signal user" : "";
+		return SignalNames::isRawId(who) ? SignalNames::UNNAMED : "";
 	}
 	return alias != NULL ? alias : "";
 }

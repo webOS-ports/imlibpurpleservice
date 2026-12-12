@@ -8,8 +8,8 @@
  * Foundation.
  *
  * IMMessage.cpp: the name an incoming message's sender is given (from.name), which the chat
- * threader takes as the thread's name. A Telegram 1:1 sender is a routable id ("id<userId>"), so
- * its name comes separately; other services' 1:1 senders keep what they had.
+ * threader takes as the thread's name. A Telegram 1:1 sender is a routable id ("id<userId>") and a
+ * Signal one a UUID, so their names come separately; other services' 1:1 senders keep what they had.
  */
 
 #include "IMMessage.h"
@@ -74,12 +74,39 @@ TEST(FromName, TelegramSenderWithoutAliasHasNoName)
 	EXPECT_EQ("(none)", get(fromOf(Incoming()), "name"));
 }
 
-TEST(FromName, OtherServicesUnchanged)
+// A Signal 1:1 sender is a UUID: its name is the thread's too, but never a stand-in for one, which
+// would go over the name the thread has (SignalNames.h).
+TEST(FromName, SignalSenderNamedByItsAlias)
 {
 	Incoming in;
 	in.serviceName = "type_signal";
 	in.usernameFrom = "95f174a3-4546-4f44-9b07-3db2cedb7a57";
-	in.usernameFromDisplay = "Signal user";
+	in.usernameFromDisplay = "Anna";
+	MojObject from = fromOf(in);
+	EXPECT_EQ("95f174a3-4546-4f44-9b07-3db2cedb7a57", get(from, "addr"));
+	EXPECT_EQ("Anna", get(from, "name"));
+}
+
+TEST(FromName, SignalSenderNeverNamedByAStandIn)
+{
+	const char* const standIns[] = { "Signal user", "95f174a3-4546-4f44-9b07-3db2cedb7a57",
+	                                 "PNI:95f174a3-4546-4f44-9b07-3db2cedb7a57", "+31611111111", " " };
+	for (const char* standIn : standIns)
+	{
+		Incoming in;
+		in.serviceName = "type_signal";
+		in.usernameFrom = "95f174a3-4546-4f44-9b07-3db2cedb7a57";
+		in.usernameFromDisplay = standIn;
+		EXPECT_EQ("(none)", get(fromOf(in), "name")) << standIn;
+	}
+}
+
+TEST(FromName, OtherServicesUnchanged)
+{
+	Incoming in;
+	in.serviceName = "type_whatsapp";
+	in.usernameFrom = "+31611111111";
+	in.usernameFromDisplay = "Anna";
 	EXPECT_EQ("(none)", get(fromOf(in), "name"));
 }
 
