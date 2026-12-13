@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include "IMMessage.h"
+#include "SignalNames.h"
 #include "MessageChanges.h"
 #include "IMServiceHandler.h"
 #include "sanitize.h"
@@ -270,10 +271,13 @@ MojErr IMMessage::initFromCallback(const char* serviceName, const char* username
 		}
 	}
 	// webOS Telegram: a 1:1 sender is a routable id ("id<userId>"); its name, the buddy's alias, comes
-	// as usernameFromDisplay and is the thread's name until the buddy is a contact. Only for
-	// Telegram: what the other services pass there for a 1:1 has not been tried as a thread name.
-	else if (!outgoing && serviceName != NULL && strcmp(serviceName, "type_telegram") == 0 &&
-	         usernameFromDisplay != NULL && *usernameFromDisplay != '\0') {
+	// as usernameFromDisplay and is the thread's name until the buddy is a contact. The same for
+	// Signal, whose sender is a UUID, but only with a name of the person: a stand-in for one
+	// (SignalNames.h) would go over the name the thread has. Only for these two: what the other
+	// services pass there for a 1:1 has not been tried as a thread name.
+	else if (!outgoing && serviceName != NULL && usernameFromDisplay != NULL && *usernameFromDisplay != '\0' &&
+	         (strcmp(serviceName, "type_telegram") == 0 ||
+	          (strcmp(serviceName, "type_signal") == 0 && !SignalNames::isStandIn(usernameFromDisplay)))) {
 		char *safeSender = encodeAstralEntities(usernameFromDisplay);
 		err = fromDisplayName.assign(safeSender ? safeSender : usernameFromDisplay);
 		if (safeSender) free(safeSender);

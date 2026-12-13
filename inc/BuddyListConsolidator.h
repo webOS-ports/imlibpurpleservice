@@ -76,6 +76,14 @@ public:
 	MojErr consolidateContacts();
 	MojErr consolidateBuddyStatus();
 
+	// How long a buddy must stay missing from complete buddy lists before its contact is deleted.
+	static const long MISSING_GRACE_SECONDS;
+
+	// Of the contacts (record ids) a complete buddy list of accountId leaves out at nowSeconds (a
+	// monotonic clock), the ones to delete now: those left out since MISSING_GRACE_SECONDS or more.
+	// A contact that is not left out any more is forgotten.
+	static void confirmMissing(const MojString& accountId, const MojObject& missingIds, long nowSeconds, MojObject& confirmedIds);
+
 private:
 	typedef std::map<MojString, MojObject> BuddyMap;
 	void getNewBuddyMap(BuddyMap& buddiesMap);

@@ -28,6 +28,12 @@
 #include "IMServiceApp.h"
 #include "PalmImCommon.h"
 #include "IMServiceHandler.h"
+#include "SignalNames.h"
+
+#include <map>
+#include <string>
+
+#include <glib.h>
 
 const unsigned int BuddyListConsolidator::CONTACTS_SET = 0x01;
 const unsigned int BuddyListConsolidator::BUDDYSTATUS_SET = 0x02;
@@ -132,8 +138,30 @@ MojErr BuddyListConsolidator::consolidateContacts()
 			}
 			else
 			{
-				m_dbClient.del(m_contactsDeleteSlot, contactIdsToDelete.arrayBegin(), contactIdsToDelete.arrayEnd());
+				// webOS: a buddy can also be missing from a complete list for a while: whatsmeow
+				// adds the followed WhatsApp Channels ("<id>@newsletter") up to a minute after
+				// login, and the lists taken before that (at login, and at a re-sync for other
+				// buddies) leave them out. Each login deleted such a contact and added it again,
+				// and with it its person. A contact is now deleted only when its buddy has been
+				// missing for MISSING_GRACE_SECONDS: one really removed goes at the first list
+				// after that, usually at the next login.
+				MojObject confirmedIds(MojObject::TypeArray);
+				confirmMissing(m_accountId, contactIdsToDelete, (long) (g_get_monotonic_time() / G_USEC_PER_SEC), confirmedIds);
+				if (confirmedIds.size() < contactIdsToDelete.size())
+				{
+					MojLogWarning(IMServiceApp::s_log, _T("consolidateContacts: keeping %d contacts whose buddy has been missing for less than %ld s"), (int) (contactIdsToDelete.size() - confirmedIds.size()), MISSING_GRACE_SECONDS);
+				}
+				if (!confirmedIds.empty())
+				{
+					m_dbClient.del(m_contactsDeleteSlot, confirmedIds.arrayBegin(), confirmedIds.arrayEnd());
+				}
 			}
+		}
+		else
+		{
+			// Nothing is missing: nothing is waiting to be deleted either.
+			MojObject none(MojObject::TypeArray), unused(MojObject::TypeArray);
+			confirmMissing(m_accountId, none, (long) (g_get_monotonic_time() / G_USEC_PER_SEC), unused);
 		}
 
 		if (!contactsToMerge.empty())
@@ -143,6 +171,32 @@ MojErr BuddyListConsolidator::consolidateContacts()
 	}
 
 	return err;
+}
+
+const long BuddyListConsolidator::MISSING_GRACE_SECONDS = 600;
+
+// Per account, the contacts complete buddy lists leave out, with when that was first seen. Only in
+// memory: after a restart the wait starts again.
+static std::map<std::string, std::map<std::string, long> > s_missingContacts;
+
+void BuddyListConsolidator::confirmMissing(const MojString& accountId, const MojObject& missingIds, long nowSeconds, MojObject& confirmedIds)
+{
+	std::map<std::string, long>& before = s_missingContacts[std::string(accountId.data())];
+	std::map<std::string, long> now;
+	MojObject::ConstArrayIterator itr = missingIds.arrayBegin();
+	for (; itr != missingIds.arrayEnd(); ++itr)
+	{
+		MojString id;
+		if (itr->stringValue(id) != MojErrNone)
+			continue;
+		std::string key(id.data());
+		std::map<std::string, long>::const_iterator seen = before.find(key);
+		long since = (seen != before.end()) ? seen->second : nowSeconds;
+		if (nowSeconds - since >= MISSING_GRACE_SECONDS)
+			confirmedIds.push(*itr);
+		now[key] = since;
+	}
+	before.swap(now);
 }
 
 MojErr BuddyListConsolidator::consolidateBuddyStatus()
@@ -333,6 +387,47 @@ bool ContactConsolidationHelper::getUsername(const MojObject& contact, MojString
 }
 
 
+// A contact's "name" object for a buddy: the first and last name when the prpl gave them (Telegram,
+// for saved contacts), else the display name split on its last space: "Alan Morford" is given
+// "Alan", family "Morford"; a single word is the given name. Without a "name" the Contacts and
+// Messaging apps show the raw IM id (the nickname alone is not used for display). Returns false
+// when the buddy has no name at all. bothParts writes an empty part too, for a merge into a
+// contact that may still have one from an earlier name.
+static bool nameFromBuddy(const MojObject& buddy, const MojString& displayName, bool bothParts, MojObject& nameObj)
+{
+	bool found = false;
+	MojString given, family;
+	buddy.get("firstName", given, found);
+	const bool hasFirst = found && !given.empty();
+	buddy.get("lastName", family, found);
+	const bool hasLast = found && !family.empty();
+	if (!hasFirst)
+		given.clear();
+	if (!hasLast)
+		family.clear();
+	if (!hasFirst && !hasLast)
+	{
+		if (displayName.empty())
+			return false;
+		const char* full = displayName.data();
+		const char* sp = strrchr(full, ' ');
+		if (sp != NULL && sp != full && *(sp + 1) != '\0')
+		{
+			given.assign(full, (MojSize)(sp - full));
+			family.assign(sp + 1);
+		}
+		else
+		{
+			given = displayName;
+		}
+	}
+	if (bothParts || !given.empty())
+		nameObj.put("givenName", given);
+	if (bothParts || !family.empty())
+		nameObj.put("familyName", family);
+	return true;
+}
+
 // Compares the avatar path and displayName for contacts. If there are diffs, the changed properties
 // are added to the diffs object along with the _id property so it can be used with db.merge
 //TODO: compare avatar, displayName, status, availability, and group for buddy status.
@@ -348,10 +443,38 @@ bool ContactConsolidationHelper::hasChanges(MojObject& oldContact, MojObject& ne
 	// synced yet on reconnect), NOT "the name was cleared". The old code overwrote the good name with ""
 	// here, blanking contacts and helping un-link 744870190 from Alan Morford (same class as the avatar
 	// bug below). Genuine name changes still carry a non-empty value.
-	if (!newDisplayName.empty() && oldDisplayName != newDisplayName)
+	//
+	// webOS Signal: a buddy without a name comes with a stand-in for one (SignalNames.h), which
+	// must not go over a name the contact has: the buddy list is rebuilt at every start, and read
+	// before the names are in.
+	bool nameChanged = !newDisplayName.empty() && oldDisplayName != newDisplayName;
+	MojString serviceName;
+	bool serviceFound = false;
+	newBuddy.get("serviceName", serviceName, serviceFound);
+	bool isSignal = serviceFound && serviceName == "type_signal";
+	if (nameChanged && isSignal)
+	{
+		SignalNames::Display incoming;
+		incoming.name = newDisplayName.data();
+		incoming.standIn = SignalNames::isStandIn(newDisplayName.data());
+		nameChanged = SignalNames::replacesStored(oldDisplayName.data(), incoming);
+	}
+	// webOS: the name a contact is shown by is its nickname and name, as formatForDB writes them
+	// for a new contact, and that is what the name above is compared with. Only for Signal, where
+	// a stand-in is kept from going over a name (above), is a new name followed: the other
+	// services' names are not yet known to be safe to follow (a WhatsApp buddy is "+<number>"
+	// until its push name is in), so for them a different name is no change at all. It used to be
+	// written to "displayName" alone, which nothing shows the contact by and which left the
+	// nickname as it was: the same difference came back at every login, and the contact (and,
+	// through the contacts linker, its person) was written again each time for nothing.
+	if (nameChanged && isSignal)
 	{
 		hasChanges = true;
 		diffs.put("displayName", newDisplayName);
+		diffs.put("nickname", newDisplayName);
+		MojObject nameObj;
+		if (nameFromBuddy(newBuddy, newDisplayName, true, nameObj))
+			diffs.put("name", nameObj);
 	}
 
 	// Buddy avatar is stored in the Contact.photo object
@@ -526,42 +649,9 @@ bool ContactConsolidationHelper::formatForDB(const MojString& accountId, const M
 				contact.put("phoneNumbers", phonesArray);
 			}
 
-			MojString firstName, lastName;
-			buddy.get("firstName", firstName, found);
-			bool hasFirst = found && !firstName.empty();
-			buddy.get("lastName", lastName, found);
-			bool hasLast = found && !lastName.empty();
-			if (hasFirst || hasLast)
-			{
-				MojObject nameObj;
-				if (hasFirst) nameObj.put("givenName", firstName);
-				if (hasLast)  nameObj.put("familyName", lastName);
+			MojObject nameObj;
+			if (nameFromBuddy(buddy, hasDisplayName ? nickname : MojString(), false, nameObj))
 				contact.put("name", nameObj);
-			}
-			else if (hasDisplayName && !nickname.empty())
-			{
-				// webOS: prpls like Facebook provide only a full display name (structured_name.text),
-				// not first/last. Without a "name" object the Contacts/Messaging app shows the raw IM
-				// id ("id<username>") instead of the name (nickname alone is not used for display).
-				// Split the display name on the last space so it renders properly:
-				// "Alan Morford" -> given "Alan", family "Morford"; a single token -> givenName.
-				MojObject nameObj;
-				const char* full = nickname.data();
-				const char* sp = strrchr(full, ' ');
-				if (sp != NULL && sp != full && *(sp + 1) != '\0')
-				{
-					MojString given, family;
-					given.assign(full, (MojSize)(sp - full));
-					family.assign(sp + 1);
-					nameObj.put("givenName", given);
-					nameObj.put("familyName", family);
-				}
-				else
-				{
-					nameObj.put("givenName", nickname);
-				}
-				contact.put("name", nameObj);
-			}
 
 			valid = true;
 			MojLogInfo(IMServiceApp::s_log, _T("contact with username=%s is valid"), username.data());

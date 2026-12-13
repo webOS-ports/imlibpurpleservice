@@ -27,7 +27,7 @@ mkdir -p "$OUT"
 "$CXX" --sysroot="$SYSROOT" -std=c++17 -O1 -g -Wall -Wextra -fpermissive -DMOJ_LINUX ${EXTRA_CXXFLAGS:-} \
 	-I"$ROOT/inc" $(pc --cflags mojodb glib-2.0 purple luna-service2) \
 	"$HERE/fromname_test.cpp" "$ROOT/src/IMMessage.cpp" "$ROOT/src/MessageChanges.cpp" \
-	"$ROOT/src/sanitize.cpp" "$ROOT/src/entities.cpp" \
+	"$ROOT/src/sanitize.cpp" "$ROOT/src/entities.cpp" "$ROOT/src/SignalNames.cpp" \
 	-L"$SYSROOT/usr/lib" -lgtest -lgtest_main -lpthread -lmojocore -ltidy $(pc --libs glib-2.0) \
 	-Wl,--dynamic-linker="$SYSROOT/usr/lib/ld-linux-x86-64.so.2" -Wl,--disable-new-dtags -Wl,-rpath,"$SYSROOT/usr/lib:$SYSROOT/lib" \
 	-o "$OUT/fromname_test"
