@@ -187,6 +187,12 @@ private:
     std::vector<std::string> m_syncNewServerRemotes;         // remoteIds of NEW servers, in put order
     MojErr syncServersChannelsStart();
     MojErr syncFindChannels();  // helper: kick off the imchannel find once server _ids are all resolved
+    // webOS: db8 caps a find at 500 rows (MojDbQuery::MaxQueryLimit) and returns a "next" page cursor
+    // when there are more. syncFindChannels() must walk ALL pages before diffing, or channels past the
+    // first 500 look "new" every sync and get re-PUT (the duplicate-imchannel bug). Accumulate the
+    // existing remoteId -> _id map across pages here, then diff once the last page has no "next".
+    MojErr syncFindChannelsPage(const MojObject& pageObj); // issue one page (empty object = first page)
+    std::map<std::string, MojString> m_syncExistingChannels; // channel remoteId -> _id, across all pages
     // put-chain (drives m_syncInFlight): find servers -> put new servers -> find channels -> put new channels
     MojDbClient::Signal::Slot<IMServiceHandler> m_syncFindServersSlot;
     MojErr syncFindServersResult(MojObject& payload, MojErr err);

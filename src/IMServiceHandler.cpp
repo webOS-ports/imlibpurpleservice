@@ -944,13 +944,36 @@ MojErr IMServiceHandler::syncPutServersResult(MojObject& payload, MojErr err)
 }
 
 // Stage 4: find existing imchannel rows so we can diff (not wipe) the channels too.
+//
+// db8 caps a find at MojDbQuery::MaxQueryLimit (500) rows per response and, when more match, returns
+// a "next" page cursor. A single unpaginated find therefore only ever saw the first 500 channels, so
+// every channel past 500 was absent from the "existing" map, looked new, and was PUT again on every
+// sync - the recurring duplicate-imchannel bug (thousands of rows for a ~1200-chat Teams account).
+// Walk ALL pages, accumulating into m_syncExistingChannels, and only diff once a page has no "next".
 MojErr IMServiceHandler::syncFindChannels()
+{
+	m_syncExistingChannels.clear();
+	MojObject emptyPage; // null/empty -> first page
+	return syncFindChannelsPage(emptyPage);
+}
+
+// Issue one page of the imchannel find. An empty pageObj fetches the first page; otherwise it is the
+// "next" cursor returned by the previous page's result. The same slot handles every page.
+MojErr IMServiceHandler::syncFindChannelsPage(const MojObject& pageObj)
 {
 	MojDbQuery query;
 	MojErr err = query.from(_T("com.palm.imchannel:1"));
 	MojErrCheck(err);
 	err = query.where(_T("serviceName"), MojDbQuery::OpEq, m_syncServiceName);
 	MojErrCheck(err);
+	query.limit(MojDbQuery::MaxQueryLimit); // full 500-row pages
+	if (!pageObj.undefined() && !pageObj.null())
+	{
+		MojDbQuery::Page page;
+		err = page.fromObject(pageObj);
+		MojErrCheck(err);
+		query.page(page);
+	}
 	err = m_dbClient.find(m_syncFindChannelsSlot, query);
 	MojErrCheck(err);
 	return MojErrNone;
@@ -968,7 +991,7 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 		return MojErrNone;
 	}
 
-	std::map<std::string, MojString> existing; // channel remoteId -> _id
+	// Accumulate this page's rows into the cross-page map (remoteId -> _id).
 	MojObject results;
 	payload.get(_T("results"), results);
 	for (MojObject::ConstArrayIterator it = results.arrayBegin(); it != results.arrayEnd(); ++it)
@@ -978,8 +1001,17 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 		it->get(_T("remoteId"), rid, f);
 		it->get(_T("_id"), id, f);
 		if (!rid.empty())
-			existing[std::string(rid.data())] = id;
+			m_syncExistingChannels[std::string(rid.data())] = id;
 	}
+
+	// More pages? db8 returns a "next" cursor when the result was truncated at the 500-row cap.
+	// Fetch the next page before diffing so the existing-channel map is complete.
+	MojObject nextPage;
+	if (payload.get(_T("next"), nextPage))
+		return syncFindChannelsPage(nextPage);
+
+	// Last page reached: diff against the full set gathered across every page.
+	std::map<std::string, MojString>& existing = m_syncExistingChannels;
 
 	MojObject::ObjectVec mergeChannels, putChannels;
 	MojObject delGoneChannels;
