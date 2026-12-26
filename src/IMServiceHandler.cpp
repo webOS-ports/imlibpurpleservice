@@ -953,6 +953,7 @@ MojErr IMServiceHandler::syncPutServersResult(MojObject& payload, MojErr err)
 MojErr IMServiceHandler::syncFindChannels()
 {
 	m_syncExistingChannels.clear();
+	m_syncExistingChannelLmt.clear();
 	MojObject emptyPage; // null/empty -> first page
 	return syncFindChannelsPage(emptyPage);
 }
@@ -1000,8 +1001,13 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 		bool f = false;
 		it->get(_T("remoteId"), rid, f);
 		it->get(_T("_id"), id, f);
+		MojInt64 lmt = 0;
+		it->get(_T("lastMessageTimestamp"), lmt);
 		if (!rid.empty())
+		{
 			m_syncExistingChannels[std::string(rid.data())] = id;
+			m_syncExistingChannelLmt[std::string(rid.data())] = lmt;
+		}
 	}
 
 	// More pages? db8 returns a "next" cursor when the result was truncated at the 500-row cap.
@@ -1044,6 +1050,8 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 			bool muted = false, background = false;
 			const bool hasMuted = cIt->get(_T("muted"), muted);
 			const bool hasBackground = cIt->get(_T("background"), background);
+			MojInt64 lastMessageTimestamp = 0;
+			const bool hasLmt = cIt->get(_T("lastMessageTimestamp"), lastMessageTimestamp);
 			if (remoteId.empty())
 				continue;
 			incoming.insert(std::string(remoteId.data()));
@@ -1066,6 +1074,15 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 					MojErrCheck(m.putBool(_T("muted"), muted));
 				if (hasBackground)
 					MojErrCheck(m.putBool(_T("background"), background));
+				// Rooms ordering: keep the MAX of the stored time and the server-enumerated one, so
+				// this sync never lowers a value the forward path (threader.js) wrote, and vice versa.
+				{
+					std::map<std::string, MojInt64>::iterator le = m_syncExistingChannelLmt.find(std::string(remoteId.data()));
+					MojInt64 storedLmt = (le != m_syncExistingChannelLmt.end()) ? le->second : 0;
+					MojInt64 bestLmt = (hasLmt && lastMessageTimestamp > storedLmt) ? lastMessageTimestamp : storedLmt;
+					if (bestLmt > 0)
+						MojErrCheck(m.putInt(_T("lastMessageTimestamp"), bestLmt));
+				}
 				MojErrCheck(mergeChannels.push(m));
 			}
 			else
@@ -1085,6 +1102,8 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 					MojErrCheck(channel.putBool(_T("muted"), muted));
 				if (hasBackground)
 					MojErrCheck(channel.putBool(_T("background"), background));
+				if (hasLmt && lastMessageTimestamp > 0)
+					MojErrCheck(channel.putInt(_T("lastMessageTimestamp"), lastMessageTimestamp));
 				MojErrCheck(putChannels.push(channel));
 			}
 		}

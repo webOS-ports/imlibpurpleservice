@@ -193,6 +193,9 @@ private:
     // existing remoteId -> _id map across pages here, then diff once the last page has no "next".
     MojErr syncFindChannelsPage(const MojObject& pageObj); // issue one page (empty object = first page)
     std::map<std::string, MojString> m_syncExistingChannels; // channel remoteId -> _id, across all pages
+    // channel remoteId -> its stored lastMessageTimestamp, so a merge keeps the MAX of the stored and
+    // the server-enumerated time (the forward path and this sync path must not clobber each other).
+    std::map<std::string, MojInt64> m_syncExistingChannelLmt;
     // put-chain (drives m_syncInFlight): find servers -> put new servers -> find channels -> put new channels
     MojDbClient::Signal::Slot<IMServiceHandler> m_syncFindServersSlot;
     MojErr syncFindServersResult(MojObject& payload, MojErr err);

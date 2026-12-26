@@ -4604,6 +4604,13 @@ bool LibpurpleAdapter::enumerateServersChannels(const char* serviceName, const c
 			const bool hasOptions = ChannelOptions::supports(account);
 			const ChannelOptions::Flags flags = hasOptions ? ChannelOptions::flagsOf(chat) : ChannelOptions::Flags();
 
+			// webOS Rooms ordering: a prpl that knows a chat's server-side last-activity time stamps
+			// it on the chat blist node as the "last_activity" int (purple-teams does this from the
+			// conversations list). Carry it onto the channel so syncServersChannels can seed
+			// imchannel.lastMessageTimestamp -- the field the Rooms list orders by. Chats with no
+			// stamp (0) keep their position order. Generic: any prpl setting "last_activity" benefits.
+			int lastActivity = purple_blist_node_get_int(child, "last_activity");
+
 			// churn-guard signature: server + channel key (the set makes it order-independent), and
 			// the options, so changing one syncs.
 			std::string sigEntry = guildName + std::string("\x1f") + chanId;
@@ -4612,6 +4619,11 @@ bool LibpurpleAdapter::enumerateServersChannels(const char* serviceName, const c
 				sigEntry += std::string("\x1f") + (flags.muted ? "m" : "-") + (flags.background ? "b" : "-")
 					+ (flags.serverMuted ? "M" : "-") + (flags.serverBackground ? "B" : "-");
 			}
+			// Include last_activity so a freshly-stamped time (arriving after the roster first
+			// settled) re-fires the sync instead of being skipped as an unchanged roster. The sync
+			// is merge-only for channels, so this adds a cheap merge, not destructive churn.
+			if (lastActivity > 0)
+				sigEntry += std::string("\x1f") + "t" + std::to_string(lastActivity);
 			sigSet.insert(sigEntry);
 
 			if (serverByGuild.find(guildName) == serverByGuild.end())
@@ -4633,6 +4645,8 @@ bool LibpurpleAdapter::enumerateServersChannels(const char* serviceName, const c
 			if (!categoryName.empty())
 				channel.putString(_T("parentId"), categoryName.c_str());
 			channel.putInt(_T("position"), position++);
+			if (lastActivity > 0)
+				channel.putInt(_T("lastMessageTimestamp"), (MojInt64) lastActivity);
 
 			MojObject& server = serverByGuild[guildName];
 			if (hasOptions)
