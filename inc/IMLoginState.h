@@ -120,6 +120,9 @@ public:
 
 	void handlerDone(IMLoginStateHandlerInterface* handler);
 
+	// The handler that is asking for the full buddy list right now, NULL for none: the list goes to it.
+	void setBuddyListHandler(IMLoginStateHandlerInterface* handler) { m_buddyListHandler = handler; }
+
 	// return false if not found
 	bool getLoginStateData(const MojString& key, LoginStateData& state);
 	bool getLoginStateData(const MojString& serviceName, const MojString& username, LoginStateData& state);
@@ -143,6 +146,7 @@ private:
 	MojInt64 m_loginStateRevision;
 	// For now just assume 1 active login transaction at a time. Maybe change this later for performance
 	IMLoginStateHandlerInterface* m_signalHandler;
+	IMLoginStateHandlerInterface* m_buddyListHandler;
 	MojService*	m_service;
 	std::map<MojString, LoginStateData> m_loginState;
 
