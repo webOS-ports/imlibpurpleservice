@@ -2666,6 +2666,20 @@ void incoming_message_cb(PurpleConversation* conv, const char* who, const char* 
 		}
 	}
 
+	// webOS Teams: a sender is an "orgid:<GUID>" (org user) or "teamsvisitor:<GUID>" (guest) MRI,
+	// never a readable name, so a channel message otherwise shows the raw MRI as its sender. libpurple
+	// hands us the resolved display name in `alias` - the chat-user alias the Teams prpl sets from the
+	// message's imdisplayname or, failing that, from the sender's buddy alias / fetched profile. Use it
+	// for from.name (the Messaging app shows the person); from.addr keeps the routable MRI. Guard against
+	// an unresolved alias that is still the MRI so we never show "orgid:..." as a name.
+	if (usernameFromDisplay == NULL && serviceName == "type_teams" &&
+			alias && *alias && strcmp(alias, usernameFrom) != 0 &&
+			!g_str_has_prefix(alias, "orgid:") && !g_str_has_prefix(alias, "teamsvisitor:"))
+	{
+		usernameFromDisplayBuf = alias;
+		usernameFromDisplay = usernameFromDisplayBuf.c_str();
+	}
+
 	// call the transport service incoming message handler
 	// webOS Teams port: forward the libpurple message time (mtime, secs) so history/
 	// offline messages are stored with their original send time, not the arrival time.
