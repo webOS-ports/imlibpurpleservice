@@ -1012,9 +1012,24 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 
 	// More pages? db8 returns a "next" cursor when the result was truncated at the 500-row cap.
 	// Fetch the next page before diffing so the existing-channel map is complete.
+	//
+	// Do NOT re-issue the find synchronously from here. This handler runs inside the reply dispatch
+	// (MojSignal2::call), where m_syncFindChannelsSlot is still connected to the request that just
+	// replied - call() pushes the slot back onto that request's signal before invoking us. Calling
+	// syncFindChannelsPage() now would m_dbClient.find() with the same slot, and MojSignalBase::connect()
+	// would relink the slot's intrusive list node into the new request while it is still linked in the
+	// completed request's list. That corrupts the completed request's slot list, so when the request is
+	// torn down its ~MojSignal walks a dangling node and crashes (use-after-free / near-null SEGV). Only
+	// Teams has enough channels (>500, ~1200 chats) to reach this paged branch, which is why only Teams
+	// crash-looped. Park the cursor and resume on the next main-loop turn: by then the reply has fully
+	// unwound and the slot is disconnected, so syncFindChannelsPage() reconnects it cleanly.
 	MojObject nextPage;
 	if (payload.get(_T("next"), nextPage))
-		return syncFindChannelsPage(nextPage);
+	{
+		m_syncNextChannelsPage = nextPage;
+		g_idle_add(&IMServiceHandler::SyncFindChannelsNextPage, this);
+		return MojErrNone;
+	}
 
 	// Last page reached: diff against the full set gathered across every page.
 	std::map<std::string, MojString>& existing = m_syncExistingChannels;
@@ -2083,6 +2098,26 @@ void IMServiceHandler::ProcessDone()
 	} else {
 		MojLogInfo(IMServiceApp::s_log, "ProcessDone - %llu processes still active, accounts still online", m_activeProcesses);
 	}
+}
+
+/*
+ * Main-loop trampoline that resumes the paged imchannel find one turn after the previous page's reply.
+ * By the time this runs the reply has unwound and m_syncFindChannelsSlot is disconnected, so
+ * syncFindChannelsPage() can reconnect it without the double-connect that corrupts the slot list.
+ * One-shot: returns G_SOURCE_REMOVE so glib drops the source after it fires.
+ */
+gboolean IMServiceHandler::SyncFindChannelsNextPage(void* data)
+{
+	assert(data);
+	IMServiceHandler* handler = static_cast<IMServiceHandler*>(data);
+	MojObject page = handler->m_syncNextChannelsPage;
+	handler->m_syncNextChannelsPage = MojObject();
+	MojErr err = handler->syncFindChannelsPage(page);
+	if (err != MojErrNone) {
+		MojLogError(IMServiceApp::s_log, _T("syncFindChannelsNextPage: find(imchannel) failed: %d"), (int) err);
+		handler->m_syncInFlight = false; // abandon this reconcile; a later sync will retry
+	}
+	return G_SOURCE_REMOVE;
 }
 
 /*

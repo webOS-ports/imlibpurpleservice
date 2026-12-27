@@ -192,6 +192,12 @@ private:
     // first 500 look "new" every sync and get re-PUT (the duplicate-imchannel bug). Accumulate the
     // existing remoteId -> _id map across pages here, then diff once the last page has no "next".
     MojErr syncFindChannelsPage(const MojObject& pageObj); // issue one page (empty object = first page)
+    // The next page's cursor, parked between the reply that asked for it and the main-loop turn that
+    // issues it. The paged find must NOT re-fire from inside its own reply handler (see the comment in
+    // syncFindChannelsResult): m_syncFindChannelsSlot is still connected there, so a synchronous re-find
+    // double-connects the slot and corrupts the completed request's slot list. Defer one turn instead.
+    MojObject m_syncNextChannelsPage;
+    static gboolean SyncFindChannelsNextPage(void* data); // main-loop trampoline -> syncFindChannelsPage
     std::map<std::string, MojString> m_syncExistingChannels; // channel remoteId -> _id, across all pages
     // channel remoteId -> its stored lastMessageTimestamp, so a merge keeps the MAX of the stored and
     // the server-enumerated time (the forward path and this sync path must not clobber each other).
