@@ -467,7 +467,10 @@ bool ContactConsolidationHelper::hasChanges(MojObject& oldContact, MojObject& ne
 	// written to "displayName" alone, which nothing shows the contact by and which left the
 	// nickname as it was: the same difference came back at every login, and the contact (and,
 	// through the contacts linker, its person) was written again each time for nothing.
-	if (nameChanged && isSignal)
+	//
+	// webOS Facebook: a contact without a name takes the one that comes later. One it has is kept.
+	bool namesFacebook = serviceFound && serviceName == "type_gometa" && oldDisplayName.empty();
+	if (nameChanged && (isSignal || namesFacebook))
 	{
 		hasChanges = true;
 		diffs.put("displayName", newDisplayName);
