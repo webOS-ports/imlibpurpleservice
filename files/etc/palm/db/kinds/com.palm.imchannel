@@ -7,6 +7,10 @@
             "props": [{"name": "serverId"}, {"name": "position"}]
         },
         {
+            "name": "bylastmessage",
+            "props": [{"name": "serverId"}, {"default": 0, "name": "lastMessageTimestamp"}]
+        },
+        {
             "name": "byparent",
             "props": [{"name": "parentId"}, {"name": "position"}]
         },

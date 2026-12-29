@@ -944,13 +944,37 @@ MojErr IMServiceHandler::syncPutServersResult(MojObject& payload, MojErr err)
 }
 
 // Stage 4: find existing imchannel rows so we can diff (not wipe) the channels too.
+//
+// db8 caps a find at MojDbQuery::MaxQueryLimit (500) rows per response and, when more match, returns
+// a "next" page cursor. A single unpaginated find therefore only ever saw the first 500 channels, so
+// every channel past 500 was absent from the "existing" map, looked new, and was PUT again on every
+// sync - the recurring duplicate-imchannel bug (thousands of rows for a ~1200-chat Teams account).
+// Walk ALL pages, accumulating into m_syncExistingChannels, and only diff once a page has no "next".
 MojErr IMServiceHandler::syncFindChannels()
+{
+	m_syncExistingChannels.clear();
+	m_syncExistingChannelLmt.clear();
+	MojObject emptyPage; // null/empty -> first page
+	return syncFindChannelsPage(emptyPage);
+}
+
+// Issue one page of the imchannel find. An empty pageObj fetches the first page; otherwise it is the
+// "next" cursor returned by the previous page's result. The same slot handles every page.
+MojErr IMServiceHandler::syncFindChannelsPage(const MojObject& pageObj)
 {
 	MojDbQuery query;
 	MojErr err = query.from(_T("com.palm.imchannel:1"));
 	MojErrCheck(err);
 	err = query.where(_T("serviceName"), MojDbQuery::OpEq, m_syncServiceName);
 	MojErrCheck(err);
+	query.limit(MojDbQuery::MaxQueryLimit); // full 500-row pages
+	if (!pageObj.undefined() && !pageObj.null())
+	{
+		MojDbQuery::Page page;
+		err = page.fromObject(pageObj);
+		MojErrCheck(err);
+		query.page(page);
+	}
 	err = m_dbClient.find(m_syncFindChannelsSlot, query);
 	MojErrCheck(err);
 	return MojErrNone;
@@ -968,7 +992,7 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 		return MojErrNone;
 	}
 
-	std::map<std::string, MojString> existing; // channel remoteId -> _id
+	// Accumulate this page's rows into the cross-page map (remoteId -> _id).
 	MojObject results;
 	payload.get(_T("results"), results);
 	for (MojObject::ConstArrayIterator it = results.arrayBegin(); it != results.arrayEnd(); ++it)
@@ -977,9 +1001,38 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 		bool f = false;
 		it->get(_T("remoteId"), rid, f);
 		it->get(_T("_id"), id, f);
+		MojInt64 lmt = 0;
+		it->get(_T("lastMessageTimestamp"), lmt);
 		if (!rid.empty())
-			existing[std::string(rid.data())] = id;
+		{
+			m_syncExistingChannels[std::string(rid.data())] = id;
+			m_syncExistingChannelLmt[std::string(rid.data())] = lmt;
+		}
 	}
+
+	// More pages? db8 returns a "next" cursor when the result was truncated at the 500-row cap.
+	// Fetch the next page before diffing so the existing-channel map is complete.
+	//
+	// Do NOT re-issue the find synchronously from here. This handler runs inside the reply dispatch
+	// (MojSignal2::call), where m_syncFindChannelsSlot is still connected to the request that just
+	// replied - call() pushes the slot back onto that request's signal before invoking us. Calling
+	// syncFindChannelsPage() now would m_dbClient.find() with the same slot, and MojSignalBase::connect()
+	// would relink the slot's intrusive list node into the new request while it is still linked in the
+	// completed request's list. That corrupts the completed request's slot list, so when the request is
+	// torn down its ~MojSignal walks a dangling node and crashes (use-after-free / near-null SEGV). Only
+	// Teams has enough channels (>500, ~1200 chats) to reach this paged branch, which is why only Teams
+	// crash-looped. Park the cursor and resume on the next main-loop turn: by then the reply has fully
+	// unwound and the slot is disconnected, so syncFindChannelsPage() reconnects it cleanly.
+	MojObject nextPage;
+	if (payload.get(_T("next"), nextPage))
+	{
+		m_syncNextChannelsPage = nextPage;
+		g_idle_add(&IMServiceHandler::SyncFindChannelsNextPage, this);
+		return MojErrNone;
+	}
+
+	// Last page reached: diff against the full set gathered across every page.
+	std::map<std::string, MojString>& existing = m_syncExistingChannels;
 
 	MojObject::ObjectVec mergeChannels, putChannels;
 	MojObject delGoneChannels;
@@ -1012,6 +1065,8 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 			bool muted = false, background = false;
 			const bool hasMuted = cIt->get(_T("muted"), muted);
 			const bool hasBackground = cIt->get(_T("background"), background);
+			MojInt64 lastMessageTimestamp = 0;
+			const bool hasLmt = cIt->get(_T("lastMessageTimestamp"), lastMessageTimestamp);
 			if (remoteId.empty())
 				continue;
 			incoming.insert(std::string(remoteId.data()));
@@ -1034,6 +1089,15 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 					MojErrCheck(m.putBool(_T("muted"), muted));
 				if (hasBackground)
 					MojErrCheck(m.putBool(_T("background"), background));
+				// Rooms ordering: keep the MAX of the stored time and the server-enumerated one, so
+				// this sync never lowers a value the forward path (threader.js) wrote, and vice versa.
+				{
+					std::map<std::string, MojInt64>::iterator le = m_syncExistingChannelLmt.find(std::string(remoteId.data()));
+					MojInt64 storedLmt = (le != m_syncExistingChannelLmt.end()) ? le->second : 0;
+					MojInt64 bestLmt = (hasLmt && lastMessageTimestamp > storedLmt) ? lastMessageTimestamp : storedLmt;
+					if (bestLmt > 0)
+						MojErrCheck(m.putInt(_T("lastMessageTimestamp"), bestLmt));
+				}
 				MojErrCheck(mergeChannels.push(m));
 			}
 			else
@@ -1053,6 +1117,8 @@ MojErr IMServiceHandler::syncFindChannelsResult(MojObject& payload, MojErr err)
 					MojErrCheck(channel.putBool(_T("muted"), muted));
 				if (hasBackground)
 					MojErrCheck(channel.putBool(_T("background"), background));
+				if (hasLmt && lastMessageTimestamp > 0)
+					MojErrCheck(channel.putInt(_T("lastMessageTimestamp"), lastMessageTimestamp));
 				MojErrCheck(putChannels.push(channel));
 			}
 		}
@@ -2032,6 +2098,26 @@ void IMServiceHandler::ProcessDone()
 	} else {
 		MojLogInfo(IMServiceApp::s_log, "ProcessDone - %llu processes still active, accounts still online", m_activeProcesses);
 	}
+}
+
+/*
+ * Main-loop trampoline that resumes the paged imchannel find one turn after the previous page's reply.
+ * By the time this runs the reply has unwound and m_syncFindChannelsSlot is disconnected, so
+ * syncFindChannelsPage() can reconnect it without the double-connect that corrupts the slot list.
+ * One-shot: returns G_SOURCE_REMOVE so glib drops the source after it fires.
+ */
+gboolean IMServiceHandler::SyncFindChannelsNextPage(void* data)
+{
+	assert(data);
+	IMServiceHandler* handler = static_cast<IMServiceHandler*>(data);
+	MojObject page = handler->m_syncNextChannelsPage;
+	handler->m_syncNextChannelsPage = MojObject();
+	MojErr err = handler->syncFindChannelsPage(page);
+	if (err != MojErrNone) {
+		MojLogError(IMServiceApp::s_log, _T("syncFindChannelsNextPage: find(imchannel) failed: %d"), (int) err);
+		handler->m_syncInFlight = false; // abandon this reconcile; a later sync will retry
+	}
+	return G_SOURCE_REMOVE;
 }
 
 /*

@@ -636,6 +636,12 @@ static std::string getPrplProtocolIdFromServiceName(std::string const& serviceNa
 	// The service name "type_teams" (baked into db8 kinds / capability ids) stays decoupled either way.
 	if (serviceName == "type_teams")
 	{
+		// Prefer the WORK/commercial build (prpl-eionrobb-msteams, teams.microsoft.com)
+		// when installed, so Intune/organizational Teams accounts use it; fall back to the
+		// personal/consumer build (prpl-eionrobb-msteams-personal, teams.live.com) and then
+		// the legacy forced id, so a personal-only image still works.
+		if (purple_find_prpl("prpl-eionrobb-msteams") != NULL)
+			return "prpl-eionrobb-msteams";
 		if (purple_find_prpl("prpl-eionrobb-msteams-personal") != NULL)
 			return "prpl-eionrobb-msteams-personal";
 		return "prpl-teams-personal";
@@ -670,7 +676,7 @@ static std::string getServiceNameFromPrplProtocolId(const char* prplProtocolId)
 {
 	std::string prpl = prplProtocolId ? prplProtocolId : "";
 	// Accept BOTH the native upstream id and the legacy webOS-forced id (see the forward map above).
-	if (prpl == "prpl-teams-personal" || prpl == "prpl-eionrobb-msteams-personal")
+	if (prpl == "prpl-eionrobb-msteams" || prpl == "prpl-teams-personal" || prpl == "prpl-eionrobb-msteams-personal")
 		return "type_teams";
 	if (prpl == "prpl-hehoe-presage")
 		return "type_signal";
@@ -2660,6 +2666,20 @@ void incoming_message_cb(PurpleConversation* conv, const char* who, const char* 
 		}
 	}
 
+	// webOS Teams: a sender is an "orgid:<GUID>" (org user) or "teamsvisitor:<GUID>" (guest) MRI,
+	// never a readable name, so a channel message otherwise shows the raw MRI as its sender. libpurple
+	// hands us the resolved display name in `alias` - the chat-user alias the Teams prpl sets from the
+	// message's imdisplayname or, failing that, from the sender's buddy alias / fetched profile. Use it
+	// for from.name (the Messaging app shows the person); from.addr keeps the routable MRI. Guard against
+	// an unresolved alias that is still the MRI so we never show "orgid:..." as a name.
+	if (usernameFromDisplay == NULL && serviceName == "type_teams" &&
+			alias && *alias && strcmp(alias, usernameFrom) != 0 &&
+			!g_str_has_prefix(alias, "orgid:") && !g_str_has_prefix(alias, "teamsvisitor:"))
+	{
+		usernameFromDisplayBuf = alias;
+		usernameFromDisplay = usernameFromDisplayBuf.c_str();
+	}
+
 	// call the transport service incoming message handler
 	// webOS Teams port: forward the libpurple message time (mtime, secs) so history/
 	// offline messages are stored with their original send time, not the arrival time.
@@ -3452,6 +3472,44 @@ LibpurpleAdapter::LoginResult LibpurpleAdapter::login(LoginParams const& params,
 			/* WhatsApp's webOS username is +E.164 (for display); whatsmeow requires the JID as the
 			 * purple account username (getPurpleUsername). Every other service passes through verbatim. */
 			std::string const purpleUsername = getPurpleUsername(params.username.data(), params.serviceName.data());
+
+			/* webOS Teams port: type_teams resolves to the WORK prpl (prpl-eionrobb-msteams)
+			 * when it is registered, else a personal/legacy prpl. An earlier login() that ran
+			 * before the work prpl was registered (e.g. a personal-only image, or a build whose
+			 * protocol map preferred the personal id) can leave a STALE personal-protocol
+			 * PurpleAccount for the SAME webOS account persisted in accounts.xml. If that stale
+			 * account is ever connected it drives the WORK refresh token at the personal consumer
+			 * tenant (9188040d...), which Azure rejects with AADSTS7000012 "grant obtained for a
+			 * different tenant" -- an endless sign-in failure. Now that the prpl we WILL use is
+			 * resolved, drop any OTHER-protocol account that belongs to the SAME webOS account
+			 * (same accountId) and maps to the SAME service, so only the selected prpl remains.
+			 * Keyed on webosAccountId (not just username) so a genuinely separate personal Teams
+			 * account -- different webOS account, different id -- is never removed. */
+			if (!params.accountId.empty())
+			{
+				GList* dupNode = purple_accounts_get_all();
+				while (dupNode != NULL)
+				{
+					PurpleAccount* dup = (PurpleAccount*)dupNode->data;
+					dupNode = dupNode->next; /* advance before any removal frees the node */
+					const char* dupProto = purple_account_get_protocol_id(dup);
+					if (dupProto == NULL || purple_strequal(dupProto, prplProtocolId.c_str()))
+						continue; /* the prpl we are about to use -- keep */
+					if (getServiceNameFromPrplProtocolId(dupProto) != std::string(params.serviceName.data()))
+						continue; /* maps to a different webOS service -- not a duplicate */
+					const char* dupWebosId = purple_account_get_string(dup, "webosAccountId", NULL);
+					if (dupWebosId == NULL || !purple_strequal(dupWebosId, params.accountId.data()))
+						continue; /* belongs to a different webOS account -- keep */
+					MojLogError(IMServiceApp::s_log,
+						_T("LibpurpleAdapter::login: removing STALE duplicate account (proto %s, user %s) for service %s accountId %s -- keeping prpl %s"),
+						dupProto, purple_account_get_username(dup) ? purple_account_get_username(dup) : "",
+						params.serviceName.data(), params.accountId.data(), prplProtocolId.c_str());
+					purple_account_set_enabled(dup, UI_ID, FALSE); /* stop libpurple auto-login immediately */
+					if (purple_account_is_connected(dup) || purple_account_is_connecting(dup))
+						purple_account_disconnect(dup);
+					purple_accounts_remove(dup); /* drop from accounts.xml */
+				}
+			}
 
 			/* webOS Teams port: persist the PurpleAccount in accounts.xml so the rotated
 			 * OAuth refresh_token (the prpl stores it as the account password) and the
@@ -4604,6 +4662,13 @@ bool LibpurpleAdapter::enumerateServersChannels(const char* serviceName, const c
 			const bool hasOptions = ChannelOptions::supports(account);
 			const ChannelOptions::Flags flags = hasOptions ? ChannelOptions::flagsOf(chat) : ChannelOptions::Flags();
 
+			// webOS Rooms ordering: a prpl that knows a chat's server-side last-activity time stamps
+			// it on the chat blist node as the "last_activity" int (purple-teams does this from the
+			// conversations list). Carry it onto the channel so syncServersChannels can seed
+			// imchannel.lastMessageTimestamp -- the field the Rooms list orders by. Chats with no
+			// stamp (0) keep their position order. Generic: any prpl setting "last_activity" benefits.
+			int lastActivity = purple_blist_node_get_int(child, "last_activity");
+
 			// churn-guard signature: server + channel key (the set makes it order-independent), and
 			// the options, so changing one syncs.
 			std::string sigEntry = guildName + std::string("\x1f") + chanId;
@@ -4612,6 +4677,11 @@ bool LibpurpleAdapter::enumerateServersChannels(const char* serviceName, const c
 				sigEntry += std::string("\x1f") + (flags.muted ? "m" : "-") + (flags.background ? "b" : "-")
 					+ (flags.serverMuted ? "M" : "-") + (flags.serverBackground ? "B" : "-");
 			}
+			// Include last_activity so a freshly-stamped time (arriving after the roster first
+			// settled) re-fires the sync instead of being skipped as an unchanged roster. The sync
+			// is merge-only for channels, so this adds a cheap merge, not destructive churn.
+			if (lastActivity > 0)
+				sigEntry += std::string("\x1f") + "t" + std::to_string(lastActivity);
 			sigSet.insert(sigEntry);
 
 			if (serverByGuild.find(guildName) == serverByGuild.end())
@@ -4633,6 +4703,8 @@ bool LibpurpleAdapter::enumerateServersChannels(const char* serviceName, const c
 			if (!categoryName.empty())
 				channel.putString(_T("parentId"), categoryName.c_str());
 			channel.putInt(_T("position"), position++);
+			if (lastActivity > 0)
+				channel.putInt(_T("lastMessageTimestamp"), (MojInt64) lastActivity);
 
 			MojObject& server = serverByGuild[guildName];
 			if (hasOptions)
