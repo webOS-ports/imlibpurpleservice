@@ -42,6 +42,7 @@
 IMLoginState::IMLoginState(MojService* service, IMServiceApp::Listener* listener)
 : m_loginStateRevision(0),
   m_signalHandler(NULL),
+  m_buddyListHandler(NULL),
   m_service(service),
   m_retryCount(0)
 {
@@ -160,13 +161,18 @@ void IMLoginState::buddyListResult(const char* serviceName, const char* username
 	}
 	else
 	{
-		if (m_signalHandler == NULL)
+		// The list is for the handler that asked for it. m_signalHandler is only the newest one:
+		// another login-state change can have replaced it (or its end cleared it) while the asking
+		// handler's own query was out, and a handler that did not ask has no consolidator, so it
+		// dropped the list. The account then stayed in "retrieving-buddies" with no contacts.
+		IMLoginStateHandlerInterface* handler = m_buddyListHandler != NULL ? m_buddyListHandler : m_signalHandler;
+		if (handler == NULL)
 		{
-			MojLogError(IMServiceApp::s_log, _T("buddyListResult called but m_signalHandler == NULL. Doing nothing."));
+			MojLogError(IMServiceApp::s_log, _T("buddyListResult called but there is no handler. Doing nothing."));
 		}
 		else
 		{
-			m_signalHandler->fullBuddyListResult(serviceName, username, buddyList);
+			handler->fullBuddyListResult(serviceName, username, buddyList);
 		}
 	}
 }
@@ -1072,7 +1078,10 @@ MojErr IMLoginStateHandler::getBuddyLists(const MojString& serviceName, const Mo
 	m_buddyListConsolidator = new BuddyListConsolidator(m_service, accountId);
 
 	// Get a full list of buddies. The result is asynchronously returned via the buddyListResult() callback
+	// - which the adapter calls before it returns.
+	m_loginStateController->setBuddyListHandler(this);
 	bool ok = LibpurpleAdapter::getFullBuddyList(serviceName, username);
+	m_loginStateController->setBuddyListHandler(NULL);
 	if (ok)
 	{
 		//TODO move these two slots into BuddyListConsolidator??

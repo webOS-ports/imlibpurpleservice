@@ -1522,15 +1522,19 @@ static void buddy_added_cb(PurpleBuddy* buddy)
 // webOS Signal: purple-presage adds a buddy for whoever writes and names it later, when the phone's
 // contacts or the person's profile have come: an alias change, which adds no buddy. The buddy list
 // read after the buddy was added has no name for it then (SignalNames.h), and nothing read it again.
-// Do so when a Signal buddy's alias changes, through the same debounce as an added buddy. Only for
-// Signal: the other prpls name a buddy as they add it.
+// Do so when a Signal buddy's alias changes, through the same debounce as an added buddy. Facebook
+// is the same: an encrypted message names nobody, and the name is looked up when one comes. Not for
+// the other prpls, which name a buddy as they add it.
 static void blist_node_aliased_cb(PurpleBlistNode* node, const char* oldAlias)
 {
 	(void) oldAlias;
 	if (node == NULL || !PURPLE_BLIST_NODE_IS_BUDDY(node))
 		return;
 	PurpleAccount* account = purple_buddy_get_account((PurpleBuddy*)node);
-	if (account == NULL || getServiceNameFromPurpleAccount(account) != "type_signal")
+	if (account == NULL)
+		return;
+	std::string const serviceName = getServiceNameFromPurpleAccount(account);
+	if (serviceName != "type_signal" && serviceName != "type_gometa")
 		return;
 	scheduleAccountResync(account);
 }
@@ -2655,7 +2659,9 @@ void incoming_message_cb(PurpleConversation* conv, const char* who, const char* 
 	// webOS Telegram: a 1:1 sender is the buddy "id<userId>", which is all the app has to show until
 	// the account's buddies are synced as contacts: not yet while logging in, when the login chat
 	// (buddy "id0", aliased "Telegram") asks for the code. Name the sender by the buddy's alias.
-	if (usernameFromDisplay == NULL && channelName == NULL && serviceName == "type_telegram")
+	// The same for Facebook, whose buddies are numbers: somebody new is no contact yet.
+	if (usernameFromDisplay == NULL && channelName == NULL &&
+			(serviceName == "type_telegram" || serviceName == "type_gometa"))
 	{
 		PurpleBuddy* senderBuddy = purple_find_buddy(account, usernameFrom);
 		const char* senderAlias = senderBuddy ? purple_buddy_get_alias_only(senderBuddy) : NULL;
