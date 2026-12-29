@@ -73,6 +73,7 @@
 #include "IrcSupport.h"
 #include "ChannelOptions.h"
 #include "SignalNames.h"
+#include "TeamsNames.h"
 
 //#include <cjson/json.h>
 //#include <lunaservice.h>
@@ -2673,17 +2674,23 @@ void incoming_message_cb(PurpleConversation* conv, const char* who, const char* 
 	}
 
 	// webOS Teams: a sender is an "orgid:<GUID>" (org user) or "teamsvisitor:<GUID>" (guest) MRI,
-	// never a readable name, so a channel message otherwise shows the raw MRI as its sender. libpurple
-	// hands us the resolved display name in `alias` - the chat-user alias the Teams prpl sets from the
-	// message's imdisplayname or, failing that, from the sender's buddy alias / fetched profile. Use it
-	// for from.name (the Messaging app shows the person); from.addr keeps the routable MRI. Guard against
-	// an unresolved alias that is still the MRI so we never show "orgid:..." as a name.
-	if (usernameFromDisplay == NULL && serviceName == "type_teams" &&
-			alias && *alias && strcmp(alias, usernameFrom) != 0 &&
-			!g_str_has_prefix(alias, "orgid:") && !g_str_has_prefix(alias, "teamsvisitor:"))
+	// never a readable name, so a message otherwise shows the raw MRI as its sender. `alias` is the
+	// sender's buddy alias, which only someone in the buddy list has. In a chat the Teams prpl also
+	// puts the name the message carries (imdisplayname) on the chat's user, and that is the only
+	// name there is for someone who is no buddy, such as a member of another organisation; libpurple
+	// does not pass it on, as the prpl has no get_cb_alias. Take the first of the two that is a name
+	// (TeamsNames.h) for from.name; from.addr keeps the routable MRI.
+	if (usernameFromDisplay == NULL && serviceName == "type_teams")
 	{
-		usernameFromDisplayBuf = alias;
-		usernameFromDisplay = usernameFromDisplayBuf.c_str();
+		const char* chatUserAlias = NULL;
+		if (who && *who && purple_conversation_get_type(conv) == PURPLE_CONV_TYPE_CHAT)
+		{
+			PurpleConvChatBuddy* cb = purple_conv_chat_cb_find(PURPLE_CONV_CHAT(conv), who);
+			chatUserAlias = cb ? cb->alias : NULL;
+		}
+		usernameFromDisplayBuf = TeamsNames::senderName(usernameFrom, alias, chatUserAlias);
+		if (!usernameFromDisplayBuf.empty())
+			usernameFromDisplay = usernameFromDisplayBuf.c_str();
 	}
 
 	// call the transport service incoming message handler
