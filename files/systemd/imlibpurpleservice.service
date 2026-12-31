@@ -40,6 +40,9 @@ ExecStart=/usr/sbin/imlibpurpleservice -c {\"log\":{\"appender\":{\"type\":\"pml
 
 Restart=always
 RestartSec=5
+# It keeps the chat and call accounts connected: without it no message comes in and no
+# call rings. Let the kernel kill apps first, as with the other system services.
+OOMScoreAdjust=-500
 # Give connectors (Signal's in-process JVM, WhatsApp's contact sync) time to disconnect cleanly
 # before SIGKILL.
 TimeoutStopSec=20
