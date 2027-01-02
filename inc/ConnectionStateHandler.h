@@ -26,6 +26,8 @@
 #ifndef CONNECTIONSTATEHANDLER_H_
 #define CONNECTIONSTATEHANDLER_H_
 
+#include <glib.h>
+
 #include "core/MojService.h"
 #include "core/MojServiceMessage.h"
 #include "db/MojDbServiceClient.h"
@@ -50,12 +52,23 @@ public:
 		bool hasConnData() { return m_receivedResponse; }
 
 	private:
+		// Seconds between two tries to subscribe to the connection manager while it is away.
+		static const unsigned int DIRECT_RESUBSCRIBE_SECONDS = 5;
+
+		// (Re)makes the direct getStatus subscription; it answers with the current status.
+		void subscribeDirect();
+		// The subscription is gone: make it again, a little later and off this call stack.
+		void scheduleDirectResubscribe();
+		static gboolean directResubscribeTimeout(gpointer data);
+
 		MojDbClient::Signal::Slot<ConnectionStateHandler> m_connMgrSubscriptionSlot;
 		MojDbClient::Signal::Slot<ConnectionStateHandler> m_connMgrDirectSlot;
 
 		MojService*	m_service;
 		ConnectionState* m_connState;
 		bool m_receivedResponse;
+		// The pending try to subscribe again, 0 when there is none.
+		guint m_directResubscribeTimer;
 	};
 
 	class ConnectionChangedScheduler : public MojSignalHandler {

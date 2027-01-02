@@ -105,3 +105,38 @@ TEST(ReadNetworkInterface, ALostInterfaceKeepsItsLastAddress)
 	EXPECT_FALSE(readNetworkInterface(down, _T("wifi"), ip));
 	EXPECT_STREQ("192.168.1.20", ip.data());
 }
+
+// classifyConnectionFeedReply(): what an answer on the getStatus subscription is.
+
+TEST(ConnectionFeedReply, AStatusIsAStatus)
+{
+	EXPECT_EQ(ConnectionFeedStatus, classifyConnectionFeedReply(status(kWiredOnly), MojErrNone));
+	// As webos-connman-adapter sends it, with its returnValue.
+	EXPECT_EQ(ConnectionFeedStatus, classifyConnectionFeedReply(
+		status("{\"returnValue\":true,\"isInternetConnectionAvailable\":false,\"wifi\":{\"state\":\"disconnected\"}}"), MojErrNone));
+}
+
+// What the bus sends on every open call to a service that went away, and on a call to one that
+// is not running. MojService hands the errorCode over as err.
+TEST(ConnectionFeedReply, TheServiceGoingAwayEndsTheFeed)
+{
+	MojObject down = status("{\"serviceName\":\"com.palm.connectionmanager\",\"returnValue\":false,"
+		"\"errorCode\":-1,\"errorText\":\"com.palm.connectionmanager is not running.\"}");
+	EXPECT_EQ(ConnectionFeedLost, classifyConnectionFeedReply(down, (MojErr) -1));
+	EXPECT_EQ(ConnectionFeedLost, classifyConnectionFeedReply(down, MojErrNone));
+}
+
+// An error with a status in it is still an error: nothing more comes after it.
+TEST(ConnectionFeedReply, AnErrorWinsOverAStatus)
+{
+	EXPECT_EQ(ConnectionFeedLost, classifyConnectionFeedReply(status(kWiredOnly), MojErrInternal));
+	EXPECT_EQ(ConnectionFeedLost, classifyConnectionFeedReply(
+		status("{\"returnValue\":false,\"isInternetConnectionAvailable\":true}"), MojErrNone));
+}
+
+// Neither a status nor the end: the subscription stays as it is.
+TEST(ConnectionFeedReply, AnAnswerWithoutStatusIsLeftAlone)
+{
+	EXPECT_EQ(ConnectionFeedOther, classifyConnectionFeedReply(status("{\"subscribed\":true,\"returnValue\":true}"), MojErrNone));
+	EXPECT_EQ(ConnectionFeedOther, classifyConnectionFeedReply(MojObject(), MojErrNone));
+}

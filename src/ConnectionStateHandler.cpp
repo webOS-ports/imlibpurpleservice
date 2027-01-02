@@ -136,7 +136,8 @@ ConnectionState::ConnectionStateHandler::ConnectionStateHandler(MojService* serv
   m_connMgrDirectSlot(this, &ConnectionState::ConnectionStateHandler::directConnectionStatusResult),
   m_service(service),
   m_connState(connState),
-  m_receivedResponse(false)
+  m_receivedResponse(false),
+  m_directResubscribeTimer(0)
 {
 	MojLogInfo(IMServiceApp::s_log, "ConnectionStateHandler constructor");
 
@@ -177,17 +178,50 @@ ConnectionState::ConnectionStateHandler::ConnectionStateHandler(MojService* serv
 	// subscription is a reliable live feed: it delivers the current status immediately on subscribe
 	// and on every change thereafter. directConnectionStatusResult wraps it into the same shape
 	// connectionManagerResult parses.
+	subscribeDirect();
+}
+
+void ConnectionState::ConnectionStateHandler::subscribeDirect()
+{
+	// Never a second request on a slot that still has one.
+	m_connMgrDirectSlot.cancel();
+
 	MojRefCountedPtr<MojServiceRequest> directReq;
-	if (m_service->createRequest(directReq) == MojErrNone)
+	MojErr derr = m_service->createRequest(directReq);
+	if (derr == MojErrNone)
 	{
 		MojObject directParams;
 		directParams.put(_T("subscribe"), true);
-		MojErr derr = directReq->send(m_connMgrDirectSlot, "com.palm.connectionmanager", "getStatus", directParams, MojServiceRequest::Unlimited);
-		if (derr)
-		{
-			MojLogError(IMServiceApp::s_log, _T("ConnectionStateHandler: direct connectionmanager getStatus subscribe failed"));
-		}
+		derr = directReq->send(m_connMgrDirectSlot, "com.palm.connectionmanager", "getStatus", directParams, MojServiceRequest::Unlimited);
 	}
+	if (derr)
+	{
+		MojLogError(IMServiceApp::s_log, _T("ConnectionStateHandler: direct connectionmanager getStatus subscribe failed: %d"), derr);
+		scheduleDirectResubscribe();
+	}
+}
+
+/*
+ * webOS: the subscription ends when the connection manager goes away, and was never made again.
+ * After a restart of webos-connman-adapter the transport kept the last status it had been sent -
+ * on a Q25 "WiFi up, no internet", from a captive portal - and dropped every login for want of a
+ * connection, for as long as it ran. The next try is a few seconds off: the service may not be
+ * back yet, and a call made to it meanwhile fails at once, which brings us here again.
+ */
+void ConnectionState::ConnectionStateHandler::scheduleDirectResubscribe()
+{
+	if (m_directResubscribeTimer == 0)
+	{
+		m_directResubscribeTimer = g_timeout_add_seconds(DIRECT_RESUBSCRIBE_SECONDS, &ConnectionStateHandler::directResubscribeTimeout, this);
+	}
+}
+
+gboolean ConnectionState::ConnectionStateHandler::directResubscribeTimeout(gpointer data)
+{
+	ConnectionStateHandler* self = static_cast<ConnectionStateHandler*>(data);
+	self->m_directResubscribeTimer = 0;
+	self->subscribeDirect();
+	return G_SOURCE_REMOVE;
 }
 
 /*
@@ -198,7 +232,14 @@ ConnectionState::ConnectionStateHandler::ConnectionStateHandler(MojService* serv
  */
 MojErr ConnectionState::ConnectionStateHandler::directConnectionStatusResult(MojObject& result, MojErr err)
 {
-	if (err == MojErrNone && result.contains(_T("isInternetConnectionAvailable")))
+	const ConnectionFeedReply reply = classifyConnectionFeedReply(result, err);
+	if (reply == ConnectionFeedLost)
+	{
+		MojLogError(IMServiceApp::s_log, _T("ConnectionStateHandler: connectionmanager status subscription lost (error %d); subscribing again in %u s"),
+				err, DIRECT_RESUBSCRIBE_SECONDS);
+		scheduleDirectResubscribe();
+	}
+	else if (reply == ConnectionFeedStatus)
 	{
 		MojObject requirements;
 		requirements.put(_T("internet"), result);
@@ -215,6 +256,10 @@ MojErr ConnectionState::ConnectionStateHandler::directConnectionStatusResult(Moj
 ConnectionState::ConnectionStateHandler::~ConnectionStateHandler()
 {
 	MojLogInfo(IMServiceApp::s_log, "ConnectionStateHandler destructor");
+	if (m_directResubscribeTimer != 0)
+	{
+		g_source_remove(m_directResubscribeTimer);
+	}
 	m_connState->connectHandlerDied();
 }
 
