@@ -31,6 +31,7 @@
 #include "db/MojDb.h"
 #include "IMMessage.h"
 #include "IMServiceApp.h"
+#include "MessagesInFlight.h"
 
 class IncomingIMHandler : public MojSignalHandler
 {
@@ -56,6 +57,11 @@ private:
 	MojErr putIMMessageToDb();
 	// The db object built in saveNewIMMessage, held across the async dedup find until the write.
 	MojObject m_pendingDbObject;
+	// The messages all handlers are working on, and ours: in it from the dedup find until this handler
+	// goes, which is after the answer to its last request.
+	static MessagesInFlight s_inFlight;
+	MessagesInFlight::Key m_inFlightKey;
+	bool m_isInFlight;
 
 	// IncomingIMMessage Object that is in process
 	MojRefCountedPtr<IMMessage> m_IMMessage;
