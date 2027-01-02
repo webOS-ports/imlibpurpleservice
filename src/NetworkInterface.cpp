@@ -67,3 +67,20 @@ bool readNetworkInterface(const MojObject& internet, const MojChar* name, MojStr
 	MojLogInfo(IMServiceApp::s_log, _T("ConnectionStateHandler::connectionManagerResult %s ipAddress=%s"), name, ipAddress.data());
 	return true;
 }
+
+ConnectionFeedReply classifyConnectionFeedReply(const MojObject& reply, MojErr err)
+{
+	if (err != MojErrNone)
+		return ConnectionFeedLost;
+
+	// MojService turns "returnValue":false into err already; a payload that got here some other
+	// way is no status either.
+	bool returnValue = true;
+	if (reply.get(_T("returnValue"), returnValue) && !returnValue)
+		return ConnectionFeedLost;
+
+	if (reply.contains(_T("isInternetConnectionAvailable")))
+		return ConnectionFeedStatus;
+
+	return ConnectionFeedOther;
+}
