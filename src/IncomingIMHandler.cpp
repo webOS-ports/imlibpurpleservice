@@ -29,12 +29,15 @@
 #include "IMServiceApp.h"
 #include "IMServiceHandler.h"
 
+MessagesInFlight IncomingIMHandler::s_inFlight;
+
 /*
  * Note the order of the globals inited below, it matters
  */
 IncomingIMHandler::IncomingIMHandler(MojService* service, IMServiceApp::Listener* listener)
 : m_IMSaveMessageSlot(this, &IncomingIMHandler::IMSaveMessageResult),
   m_IMDedupFindSlot(this, &IncomingIMHandler::IMDedupFindResult),
+  m_isInFlight(false),
   m_service(service),
   m_dbClient(service)
 {
@@ -46,6 +49,10 @@ IncomingIMHandler::IncomingIMHandler(MojService* service, IMServiceApp::Listener
 
 IncomingIMHandler::~IncomingIMHandler()
 {
+	if (m_isInFlight) {
+		s_inFlight.end(m_inFlightKey);
+	}
+
 	// tell listener we are done
 	m_listener->ProcessDone();
 }
@@ -106,6 +113,14 @@ MojErr IncomingIMHandler::saveNewIMMessage(MojRefCountedPtr<IMMessage> IMMessage
 	m_pendingDbObject.get(MOJDB_USERNAME, username, haveUser);
 
 	if (haveId && !serviceMessageId.empty() && haveSvc && haveUser) {
+		// A second copy in the same burst: db8 does not have the first one yet, so it cannot tell.
+		m_inFlightKey = MessagesInFlight::Key(serviceName.data(), username.data(), serviceMessageId.data());
+		m_isInFlight = s_inFlight.begin(m_inFlightKey);
+		if (!m_isInFlight) {
+			MojLogInfo(IMServiceApp::s_log, _T("incoming message is being saved already - skipping duplicate"));
+			return MojErrNone;
+		}
+
 		// Same (serviceName, username, serviceMessageId) scoping the reaction/receipt handlers use, so it
 		// hits the existing serviceMessageId index.
 		MojDbQuery query;
